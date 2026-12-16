@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -94,7 +95,7 @@ func handleBatchQuote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quotes, err := client.GetQuote(req.Codes...)
+	quotes, err := fetchQuotesCached(r.Context(), req.Codes)
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("获取行情失败: %v", err))
 		return
@@ -156,16 +157,8 @@ func handleGetKlineHistory(w http.ResponseWriter, r *http.Request) {
 	var resp *protocol.KlineResp
 
 	switch klineType {
-	case "minute1":
-		resp, err = client.GetKlineMinute(code, 0, limit)
-	case "minute5":
-		resp, err = client.GetKline5Minute(code, 0, limit)
-	case "minute15":
-		resp, err = client.GetKline15Minute(code, 0, limit)
-	case "minute30":
-		resp, err = client.GetKline30Minute(code, 0, limit)
-	case "hour":
-		resp, err = client.GetKlineHour(code, 0, limit)
+	case "minute1", "minute5", "minute15", "minute30", "hour":
+		resp, err = fetchKlineHistoryCached(r.Context(), code, klineType, limit)
 	case "week":
 		// 周K线使用前复权
 		resp, err = getQfqKlineDay(code)
@@ -267,39 +260,7 @@ func handleGetIndex(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var resp *protocol.KlineResp
-	var err error
-
-	// 根据类型选择对应的指数接口
-	switch klineType {
-	case "minute1":
-		resp, err = client.GetIndex(protocol.TypeKlineMinute, code, 0, limit)
-	case "minute5":
-		resp, err = client.GetIndex(protocol.TypeKline5Minute, code, 0, limit)
-	case "minute15":
-		resp, err = client.GetIndex(protocol.TypeKline15Minute, code, 0, limit)
-	case "minute30":
-		resp, err = client.GetIndex(protocol.TypeKline30Minute, code, 0, limit)
-	case "hour":
-		resp, err = client.GetIndex(protocol.TypeKline60Minute, code, 0, limit)
-	case "week":
-		resp, err = client.GetIndexWeekAll(code)
-		if resp != nil && len(resp.List) > int(limit) {
-			resp.List = resp.List[:limit]
-			resp.Count = limit
-		}
-	case "month":
-		resp, err = client.GetIndexMonthAll(code)
-		if resp != nil && len(resp.List) > int(limit) {
-			resp.List = resp.List[:limit]
-			resp.Count = limit
-		}
-	case "day":
-		fallthrough
-	default:
-		resp, err = client.GetIndexDay(code, 0, limit)
-	}
-
+	resp, err := fetchIndexCached(r.Context(), code, klineType, limit)
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("获取指数数据失败: %v", err))
 		return
@@ -322,7 +283,7 @@ func handleGetIndexAll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	limit := parsePositiveInt(r.URL.Query().Get("limit"))
-	list, err := fetchIndexAll(code, klineType)
+	list, err := fetchIndexAll(r.Context(), code, klineType)
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("获取指数历史数据失败: %v", err))
 		return
@@ -415,7 +376,12 @@ func handleGetMarketCount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, ex := range exchanges {
-		countResp, err := client.GetCount(ex)
+		var countResp *protocol.CountResp
+		err := doWithTDXPool(r.Context(), func(c *tdx.Client) error {
+			var callErr error
+			countResp, callErr = c.GetCount(ex)
+			return callErr
+		})
 		if err != nil {
 			errorResponse(w, fmt.Sprintf("获取 %s 数量失败: %v", names[ex], err))
 			return
@@ -583,7 +549,12 @@ func handleGetTradeHistory(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	resp, err := client.GetHistoryMinuteTrade(date, code, uint16(start), uint16(count))
+	var resp *protocol.TradeResp
+	err := doWithTDXPool(r.Context(), func(c *tdx.Client) error {
+		var callErr error
+		resp, callErr = c.GetHistoryMinuteTrade(date, code, uint16(start), uint16(count))
+		return callErr
+	})
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("获取历史分时成交失败: %v", err))
 		return
@@ -602,16 +573,16 @@ func handleGetMinuteTradeAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var (
-		resp *protocol.TradeResp
-		err  error
-	)
-
-	if date != "" {
-		resp, err = client.GetHistoryMinuteTradeDay(date, code)
-	} else {
-		resp, err = client.GetMinuteTradeAll(code)
-	}
+	var resp *protocol.TradeResp
+	err := doWithTDXPool(r.Context(), func(c *tdx.Client) error {
+		var callErr error
+		if date != "" {
+			resp, callErr = c.GetHistoryMinuteTradeDay(date, code)
+		} else {
+			resp, callErr = c.GetMinuteTradeAll(code)
+		}
+		return callErr
+	})
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("获取分时成交失败: %v", err))
 		return
@@ -698,7 +669,12 @@ func handleGetTradeHistoryFull(w http.ResponseWriter, r *http.Request) {
 			time.Date(historyEnd.Year(), historyEnd.Month(), historyEnd.Day(), 15, 0, 0, 0, time.Local).Add(24*time.Hour),
 			func(t time.Time) bool {
 				dateStr := t.Format("20060102")
-				resp, err := client.GetHistoryMinuteTradeDay(dateStr, code)
+				var resp *protocol.TradeResp
+				err := doWithTDXPool(r.Context(), func(c *tdx.Client) error {
+					var callErr error
+					resp, callErr = c.GetHistoryMinuteTradeDay(dateStr, code)
+					return callErr
+				})
 				if err != nil {
 					lastErr = err
 					return true
@@ -727,7 +703,12 @@ func handleGetTradeHistoryFull(w http.ResponseWriter, r *http.Request) {
 
 	if includeToday && !truncated {
 		now := time.Now()
-		resp, err := client.GetMinuteTradeAll(code)
+		var resp *protocol.TradeResp
+		err := doWithTDXPool(r.Context(), func(c *tdx.Client) error {
+			var callErr error
+			resp, callErr = c.GetMinuteTradeAll(code)
+			return callErr
+		})
 		if err == nil && resp != nil && len(resp.List) > 0 {
 			dateStr := now.Format("20060102")
 			daysCovered = append(daysCovered, dateStr)
@@ -780,7 +761,7 @@ func handleGetKlineAllTDX(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := parsePositiveInt(r.URL.Query().Get("limit"))
 
-	list, err := fetchStockKlineAllTDX(code, klineType)
+	list, err := fetchStockKlineAllTDX(r.Context(), code, klineType)
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("获取K线失败: %v", err))
 		return
@@ -1039,7 +1020,12 @@ func getAllCodeModels() ([]*tdx.CodeModel, error) {
 
 	aggregate := []*tdx.CodeModel{}
 	for _, ex := range []protocol.Exchange{protocol.ExchangeSH, protocol.ExchangeSZ, protocol.ExchangeBJ} {
-		resp, err := client.GetCodeAll(ex)
+		var resp *protocol.CodeResp
+		err := doWithTDXPool(context.Background(), func(c *tdx.Client) error {
+			var callErr error
+			resp, callErr = c.GetCodeAll(ex)
+			return callErr
+		})
 		if err != nil || resp == nil {
 			if err != nil {
 				log.Printf("从服务器获取代码失败(%s): %v", ex.String(), err)
@@ -1175,71 +1161,40 @@ func parseBool(value string) bool {
 	}
 }
 
-func fetchStockKlineAllTDX(code, klineType string) ([]*protocol.Kline, error) {
-	switch strings.ToLower(klineType) {
-	case "minute1":
-		resp, err := client.GetKlineMinuteAll(code)
-		if err != nil {
-			return nil, err
+func fetchStockKlineAllTDX(ctx context.Context, code, klineType string) ([]*protocol.Kline, error) {
+	var resp *protocol.KlineResp
+	err := doWithTDXPool(ctx, func(c *tdx.Client) error {
+		var callErr error
+		switch strings.ToLower(klineType) {
+		case "minute1":
+			resp, callErr = c.GetKlineMinuteAll(code)
+		case "minute5":
+			resp, callErr = c.GetKline5MinuteAll(code)
+		case "minute15":
+			resp, callErr = c.GetKline15MinuteAll(code)
+		case "minute30":
+			resp, callErr = c.GetKline30MinuteAll(code)
+		case "hour":
+			resp, callErr = c.GetKlineHourAll(code)
+		case "day":
+			resp, callErr = c.GetKlineDayAll(code)
+		case "week":
+			resp, callErr = c.GetKlineWeekAll(code)
+		case "month":
+			resp, callErr = c.GetKlineMonthAll(code)
+		case "quarter":
+			resp, callErr = c.GetKlineQuarterAll(code)
+		case "year":
+			resp, callErr = c.GetKlineYearAll(code)
+		default:
+			return fmt.Errorf("不支持的K线类型: %s", klineType)
 		}
-		return resp.List, nil
-	case "minute5":
-		resp, err := client.GetKline5MinuteAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "minute15":
-		resp, err := client.GetKline15MinuteAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "minute30":
-		resp, err := client.GetKline30MinuteAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "hour":
-		resp, err := client.GetKlineHourAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "day":
-		resp, err := client.GetKlineDayAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "week":
-		resp, err := client.GetKlineWeekAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "month":
-		resp, err := client.GetKlineMonthAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "quarter":
-		resp, err := client.GetKlineQuarterAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "year":
-		resp, err := client.GetKlineYearAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	default:
-		return nil, fmt.Errorf("不支持的K线类型: %s", klineType)
+		return callErr
+	})
+	if err != nil {
+		return nil, err
 	}
+	return resp.List, nil
 }
 
 func fetchStockKlineAllTHS(code, klineType string) ([]*protocol.Kline, error) {
@@ -1291,69 +1246,38 @@ func respondKlineSuccess(w http.ResponseWriter, source, klineType string, list [
 	})
 }
 
-func fetchIndexAll(code, klineType string) ([]*protocol.Kline, error) {
-	switch strings.ToLower(klineType) {
-	case "minute1":
-		resp, err := client.GetIndexAll(protocol.TypeKlineMinute, code)
-		if err != nil {
-			return nil, err
+func fetchIndexAll(ctx context.Context, code, klineType string) ([]*protocol.Kline, error) {
+	var resp *protocol.KlineResp
+	err := doWithTDXPool(ctx, func(c *tdx.Client) error {
+		var callErr error
+		switch strings.ToLower(klineType) {
+		case "minute1":
+			resp, callErr = c.GetIndexAll(protocol.TypeKlineMinute, code)
+		case "minute5":
+			resp, callErr = c.GetIndexAll(protocol.TypeKline5Minute, code)
+		case "minute15":
+			resp, callErr = c.GetIndexAll(protocol.TypeKline15Minute, code)
+		case "minute30":
+			resp, callErr = c.GetIndexAll(protocol.TypeKline30Minute, code)
+		case "hour":
+			resp, callErr = c.GetIndexAll(protocol.TypeKline60Minute, code)
+		case "week":
+			resp, callErr = c.GetIndexWeekAll(code)
+		case "month":
+			resp, callErr = c.GetIndexMonthAll(code)
+		case "quarter":
+			resp, callErr = c.GetIndexQuarterAll(code)
+		case "year":
+			resp, callErr = c.GetIndexYearAll(code)
+		case "day":
+			fallthrough
+		default:
+			resp, callErr = c.GetIndexDayAll(code)
 		}
-		return resp.List, nil
-	case "minute5":
-		resp, err := client.GetIndexAll(protocol.TypeKline5Minute, code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "minute15":
-		resp, err := client.GetIndexAll(protocol.TypeKline15Minute, code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "minute30":
-		resp, err := client.GetIndexAll(protocol.TypeKline30Minute, code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "hour":
-		resp, err := client.GetIndexAll(protocol.TypeKline60Minute, code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "week":
-		resp, err := client.GetIndexWeekAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "month":
-		resp, err := client.GetIndexMonthAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "quarter":
-		resp, err := client.GetIndexQuarterAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "year":
-		resp, err := client.GetIndexYearAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
-	case "day":
-		fallthrough
-	default:
-		resp, err := client.GetIndexDayAll(code)
-		if err != nil {
-			return nil, err
-		}
-		return resp.List, nil
+		return callErr
+	})
+	if err != nil {
+		return nil, err
 	}
+	return resp.List, nil
 }

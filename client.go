@@ -52,6 +52,16 @@ func DialDefault(op ...client.Option) (cli *Client, err error) {
 	return DialHostsRange(Hosts, op...)
 }
 
+// DialShuffledDefault 随机打乱上游节点顺序建连（开启断线重连，单帧等待 4s），适合连接池分散负载。
+func DialShuffledDefault(op ...client.Option) (cli *Client, err error) {
+	op = append([]client.Option{WithRedial()}, op...)
+	cli, err = DialWith(NewShuffledRangeDial(Hosts), op...)
+	if err == nil && cli != nil {
+		cli.Wait.SetTimeout(4 * time.Second)
+	}
+	return cli, err
+}
+
 // Dial 与服务器建立连接
 func Dial(addr string, op ...client.Option) (cli *Client, err error) {
 	return DialWith(NewTCPDial(addr), op...)

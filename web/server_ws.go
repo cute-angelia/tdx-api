@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -12,7 +13,7 @@ import (
 )
 
 var quoteFetcher = func(codes ...string) (protocol.QuotesResp, error) {
-	return client.GetQuote(codes...)
+	return fetchQuotesCached(context.Background(), codes)
 }
 
 func handleQuoteWebSocket(w http.ResponseWriter, r *http.Request) {

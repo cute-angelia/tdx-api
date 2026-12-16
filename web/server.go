@@ -31,7 +31,7 @@ func initializeGlobals() error {
 	initOnce.Do(func() {
 		var err error
 
-		client, err = tdx.DialDefault(tdx.WithDebug(false))
+		client, err = tdx.DialShuffledDefault(tdx.WithDebug(false))
 		if err != nil {
 			initErr = fmt.Errorf("连接服务器失败: %w", err)
 			return
@@ -52,13 +52,16 @@ func initializeGlobals() error {
 			}
 		}
 
+		poolSize := resolvePoolSize()
 		manager, err = tdx.NewManage(&tdx.ManageConfig{
-			Number: 4,
-		})
+			Number: poolSize,
+			Dial:   tdx.DialShuffledDefault,
+		}, tdx.WithDebug(false))
 		if err != nil {
 			initErr = fmt.Errorf("初始化数据管理器失败: %w", err)
 			return
 		}
+		log.Printf("通达信连接池已初始化，并发连接数: %d", poolSize)
 		if err := manager.Codes.Update(); err != nil {
 			log.Printf("更新管理器代码库失败: %v", err)
 		}
@@ -112,7 +115,7 @@ func handleGetQuote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quotes, err := client.GetQuote(codes...)
+	quotes, err := fetchQuotesCached(r.Context(), codes)
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("获取行情失败: %v", err))
 		return
@@ -134,17 +137,22 @@ func handleGetKline(w http.ResponseWriter, r *http.Request) {
 	var err error
 
 	switch klineType {
-	case "minute1":
-		// 分钟K线不需要复权
-		resp, err = client.GetKlineMinuteAll(code)
-	case "minute5":
-		resp, err = client.GetKline5MinuteAll(code)
-	case "minute15":
-		resp, err = client.GetKline15MinuteAll(code)
-	case "minute30":
-		resp, err = client.GetKline30MinuteAll(code)
-	case "hour":
-		resp, err = client.GetKlineHourAll(code)
+	case "minute1", "minute5", "minute15", "minute30", "hour":
+		err = doWithTDXPool(r.Context(), func(c *tdx.Client) error {
+			switch klineType {
+			case "minute1":
+				resp, err = c.GetKlineMinuteAll(code)
+			case "minute5":
+				resp, err = c.GetKline5MinuteAll(code)
+			case "minute15":
+				resp, err = c.GetKline15MinuteAll(code)
+			case "minute30":
+				resp, err = c.GetKline30MinuteAll(code)
+			case "hour":
+				resp, err = c.GetKlineHourAll(code)
+			}
+			return err
+		})
 	case "week":
 		// 周K线使用前复权（从日K线转换）
 		resp, err = getQfqKlineDay(code)
@@ -343,7 +351,7 @@ func handleGetMinute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, usedDate, err := getMinuteWithFallback(code, date)
+	resp, usedDate, err := getMinuteWithFallback(r.Context(), code, date)
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("获取分时数据失败: %v", err))
 		return
@@ -375,15 +383,17 @@ func handleGetTrade(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var resp *protocol.TradeResp
-	var err error
-
-	if date == "" {
-		// 获取今日分时成交（最近1800条）
-		resp, err = client.GetMinuteTrade(code, 0, 1800)
-	} else {
-		// 获取历史某天的分时成交
-		resp, err = client.GetHistoryMinuteTradeDay(date, code)
-	}
+	err := doWithTDXPool(r.Context(), func(c *tdx.Client) error {
+		var callErr error
+		if date == "" {
+			// 获取今日分时成交（最近1800条）
+			resp, callErr = c.GetMinuteTrade(code, 0, 1800)
+		} else {
+			// 获取历史某天的分时成交
+			resp, callErr = c.GetHistoryMinuteTradeDay(date, code)
+		}
+		return callErr
+	})
 
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("获取分时成交失败: %v", err))
@@ -451,7 +461,7 @@ func handleGetStockInfo(w http.ResponseWriter, r *http.Request) {
 	result := make(map[string]interface{})
 
 	// 1. 获取五档行情
-	quotes, err := client.GetQuote(code)
+	quotes, err := fetchQuotesCached(r.Context(), []string{code})
 	if err == nil && len(quotes) > 0 {
 		result["quote"] = quotes[0]
 	}
@@ -468,7 +478,7 @@ func handleGetStockInfo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 3. 获取今日分时数据
-	minute, minuteDate, err := getMinuteWithFallback(code, "")
+	minute, minuteDate, err := getMinuteWithFallback(r.Context(), code, "")
 	if err == nil && minute != nil {
 		result["minute"] = map[string]interface{}{
 			"date":  minuteDate,
@@ -667,15 +677,25 @@ func splitCodes(param string) []string {
 	return result
 }
 
-func getMinuteWithFallback(code, date string) (*protocol.MinuteResp, string, error) {
+func getMinuteWithFallback(ctx context.Context, code, date string) (*protocol.MinuteResp, string, error) {
 	target := strings.TrimSpace(date)
 	if target == "" {
 		target = time.Now().Format("20060102")
-		resp, err := client.GetMinute(code)
+		var resp *protocol.MinuteResp
+		err := doWithTDXPool(ctx, func(c *tdx.Client) error {
+			var callErr error
+			resp, callErr = c.GetMinute(code)
+			return callErr
+		})
 		return resp, target, err
 	}
 
-	resp, err := client.GetHistoryMinute(target, code)
+	var resp *protocol.MinuteResp
+	err := doWithTDXPool(ctx, func(c *tdx.Client) error {
+		var callErr error
+		resp, callErr = c.GetHistoryMinute(target, code)
+		return callErr
+	})
 	return resp, target, err
 	if date != "" {
 		resp, err := client.GetHistoryMinute(date, code)
@@ -757,8 +777,15 @@ func main() {
 	http.HandleFunc("/api/tasks/", handleTaskOperations)
 
 	addr := resolveServerAddr()
+	srv := &http.Server{
+		Addr:              addr,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
 	log.Printf("服务启动成功，监听 %s\n", addr)
-	log.Fatal(http.ListenAndServe(addr, nil))
+	log.Fatal(srv.ListenAndServe())
 }
 
 func resolveServerAddr() string {
